@@ -1,0 +1,27 @@
+[package]
+name = "double-double"
+version = "0.1.0"
+edition = "2021"
+description = "Double Double — keep your GNOME session awake (red cup tray app)"
+license = "MIT"
+authors = ["Voxel North"]
+readme = "README.md"
+keywords = ["gnome", "tray", "inhibit", "idle", "caffeine"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "double-double"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ksni = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "process"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+anyhow = "1"
+png = "0.17"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

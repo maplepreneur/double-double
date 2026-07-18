@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Double Double
+GenericName=Keep Awake
+Comment=Prevent the computer from locking or sleeping due to inactivity
+Exec=double-double
+Icon=double-double
+Terminal=false
+Categories=Utility;System;
+Keywords=caffeine;idle;sleep;lock;coffee;awake;tim;hortons;
+StartupNotify=false
+X-GNOME-UsesNotifications=false

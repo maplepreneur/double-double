@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- White lid -->
+  <ellipse cx="32" cy="10" rx="16" ry="5" fill="#FCFCFE"/>
+  <rect x="14" y="10" width="36" height="8" rx="1" fill="#FCFCFE"/>
+  <ellipse cx="32" cy="18" rx="18" ry="3.5" fill="#F0F0F4"/>
+  <ellipse cx="32" cy="9" rx="3" ry="2" fill="#A5A5AA"/>
+  <!-- Red cup body -->
+  <path d="M14 18 L16 56 Q32 60 48 56 L50 18 Z" fill="#C8101E"/>
+  <path d="M14 18 L50 18 L49 22 L15 22 Z" fill="#B00E1A"/>
+  <rect x="18" y="34" width="28" height="2" rx="1" fill="#FFFFFF" opacity="0.55"/>
+</svg>

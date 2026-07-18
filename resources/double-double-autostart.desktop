@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Double Double
+Comment=Prevent idle lock and sleep (tray)
+Exec=double-double
+Icon=double-double
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=2
