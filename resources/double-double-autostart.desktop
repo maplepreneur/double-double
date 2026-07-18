@@ -2,7 +2,7 @@
 Type=Application
 Name=Double Double
 Comment=Prevent idle lock and sleep (tray)
-Exec=double-double
+Exec=double-double daemon
 Icon=double-double
 Terminal=false
 Categories=Utility;

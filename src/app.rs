@@ -1,12 +1,75 @@
-//! Daemon: tray + inhibit + D-Bus control interface.
+//! Daemon: tray + inhibit + schedule/timer + D-Bus control interface.
+
+use std::path::PathBuf;
+use std::process::Command as StdCommand;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::config::{schedule_active_now, Config};
+use crate::hotkey;
 use crate::inhibit::Inhibitor;
-use crate::ipc::{self, Command};
+use crate::ipc::{self, AwakeMode, Command, Status};
 use crate::tray::CupTray;
+
+/// Runtime keep-awake source of truth.
+#[derive(Debug, Clone)]
+enum Mode {
+    Off,
+    Manual,
+    Timer { until: Instant },
+    Schedule,
+}
+
+impl Mode {
+    fn as_awake_mode(&self) -> AwakeMode {
+        match self {
+            Self::Off => AwakeMode::Off,
+            Self::Manual => AwakeMode::Manual,
+            Self::Timer { .. } => AwakeMode::Timer,
+            Self::Schedule => AwakeMode::Schedule,
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    fn remaining_secs(&self) -> Option<u64> {
+        match self {
+            Self::Timer { until } => {
+                let now = Instant::now();
+                if *until > now {
+                    Some(until.duration_since(now).as_secs())
+                } else {
+                    Some(0)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+struct DaemonState {
+    mode: Mode,
+    config: Config,
+    /// Last observed schedule-window membership (edge-trigger auto-on).
+    in_schedule_window: bool,
+}
+
+impl DaemonState {
+    fn status(&self) -> Status {
+        Status {
+            enabled: self.mode.is_on(),
+            mode: self.mode.as_awake_mode(),
+            remaining_secs: self.mode.remaining_secs(),
+            schedule_summary: self.config.schedule.summary(),
+        }
+    }
+}
 
 pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
@@ -16,55 +79,216 @@ pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
         .context("start double-double daemon (already running?)")?;
 
     let mut inhibitor = Inhibitor::new(conn);
+    let mut state = DaemonState {
+        mode: Mode::Off,
+        config: Config::load().unwrap_or_else(|e| {
+            eprintln!("double-double: config load failed ({e:#}); using defaults");
+            Config::default()
+        }),
+        in_schedule_window: false,
+    };
+
+    // Keep GNOME hotkey in sync with config on startup.
+    if let Err(e) = hotkey::apply_from_config(&state.config) {
+        eprintln!("double-double: hotkey apply failed: {e:#}");
+    }
 
     let tray = CupTray {
         enabled: false,
+        mode: AwakeMode::Off,
+        remaining_secs: None,
+        schedule_summary: state.config.schedule.summary(),
         cmd_tx: cmd_tx.clone(),
     };
     let tray_handle = tray.spawn().await.context("spawn tray icon")?;
 
     if let Some(enabled) = start_enabled {
-        apply_state(&mut inhibitor, &tray_handle, enabled).await?;
+        if enabled {
+            set_mode(
+                &mut state,
+                &mut inhibitor,
+                &tray_handle,
+                Mode::Manual,
+            )
+            .await?;
+        }
+    } else {
+        // Honour schedule immediately on launch.
+        tick_schedule(&mut state, &mut inhibitor, &tray_handle).await?;
     }
 
-    eprintln!("double-double: running (tray + Super+Ctrl+I toggle if hotkey installed)");
+    eprintln!(
+        "double-double: running (tray + schedule/timer; hotkey if installed)"
+    );
+
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Consume the immediate first tick so we don't double-fire with startup logic.
+    tick.tick().await;
 
     loop {
+        let timer_deadline = match &state.mode {
+            Mode::Timer { until } => Some(*until),
+            _ => None,
+        };
+
         tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(Command::Toggle { reply }) => {
-                        let enabled = match inhibitor.toggle().await {
-                            Ok(e) => e,
-                            Err(e) => {
-                                eprintln!("double-double: toggle failed: {e:#}");
-                                inhibitor.is_enabled()
-                            }
+                        let next = if state.mode.is_on() {
+                            Mode::Off
+                        } else {
+                            Mode::Manual
                         };
-                        sync_tray(&tray_handle, enabled).await;
-                        let _ = reply.send(enabled);
+                        if let Err(e) = set_mode(
+                            &mut state,
+                            &mut inhibitor,
+                            &tray_handle,
+                            next,
+                        )
+                        .await
+                        {
+                            eprintln!("double-double: toggle failed: {e:#}");
+                        }
+                        let _ = reply.send(state.mode.is_on());
                     }
                     Some(Command::Set { enabled, reply }) => {
-                        let enabled = match inhibitor.set_enabled(enabled).await {
-                            Ok(e) => e,
-                            Err(e) => {
-                                eprintln!("double-double: set failed: {e:#}");
-                                inhibitor.is_enabled()
-                            }
-                        };
-                        sync_tray(&tray_handle, enabled).await;
-                        let _ = reply.send(enabled);
+                        let next = if enabled { Mode::Manual } else { Mode::Off };
+                        if let Err(e) = set_mode(
+                            &mut state,
+                            &mut inhibitor,
+                            &tray_handle,
+                            next,
+                        )
+                        .await
+                        {
+                            eprintln!("double-double: set failed: {e:#}");
+                        }
+                        let _ = reply.send(state.mode.is_on());
                     }
                     Some(Command::Get { reply }) => {
-                        let _ = reply.send(inhibitor.is_enabled());
+                        let _ = reply.send(state.mode.is_on());
+                    }
+                    Some(Command::SetTimer { minutes, reply }) => {
+                        let next = if minutes == 0 {
+                            Mode::Off
+                        } else if minutes < 0 {
+                            Mode::Manual
+                        } else {
+                            Mode::Timer {
+                                until: Instant::now()
+                                    + Duration::from_secs((minutes as u64).saturating_mul(60)),
+                            }
+                        };
+                        if let Err(e) = set_mode(
+                            &mut state,
+                            &mut inhibitor,
+                            &tray_handle,
+                            next,
+                        )
+                        .await
+                        {
+                            eprintln!("double-double: set timer failed: {e:#}");
+                        }
+                        // If turning off while still inside schedule window, re-apply schedule.
+                        if minutes == 0 {
+                            if let Err(e) =
+                                tick_schedule(&mut state, &mut inhibitor, &tray_handle).await
+                            {
+                                eprintln!("double-double: schedule tick failed: {e:#}");
+                            }
+                        }
+                        let _ = reply.send(state.status());
+                    }
+                    Some(Command::GetStatus { reply }) => {
+                        let _ = reply.send(state.status());
+                    }
+                    Some(Command::GetConfig { reply }) => {
+                        let raw = state
+                            .config
+                            .to_toml_string()
+                            .unwrap_or_else(|_| String::new());
+                        let _ = reply.send(raw);
+                    }
+                    Some(Command::SetConfig { toml, reply }) => {
+                        match apply_config_toml(&mut state, &toml) {
+                            Ok(()) => {
+                                sync_tray(&tray_handle, &state.status()).await;
+                                // Treat config save as a new edge so enabling a
+                                // schedule mid-window can activate immediately.
+                                state.in_schedule_window = false;
+                                if let Err(e) =
+                                    tick_schedule(&mut state, &mut inhibitor, &tray_handle).await
+                                {
+                                    eprintln!("double-double: schedule tick failed: {e:#}");
+                                }
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e.to_string()));
+                            }
+                        }
+                    }
+                    Some(Command::OpenPreferences { reply }) => {
+                        if let Err(e) = spawn_preferences() {
+                            eprintln!("double-double: open preferences failed: {e:#}");
+                        }
+                        let _ = reply.send(());
                     }
                     Some(Command::Quit { reply }) => {
                         let _ = inhibitor.set_enabled(false).await;
+                        state.mode = Mode::Off;
                         let _ = reply.send(());
+                        // Let the D-Bus reply flush before tearing down the connection.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         break;
                     }
                     None => break,
+                }
+            }
+            _ = async {
+                if let Some(until) = timer_deadline {
+                    tokio::time::sleep_until(until).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                eprintln!("double-double: timer expired");
+                if let Err(e) = set_mode(
+                    &mut state,
+                    &mut inhibitor,
+                    &tray_handle,
+                    Mode::Off,
+                )
+                .await
+                {
+                    eprintln!("double-double: timer off failed: {e:#}");
+                }
+                // Fall back to schedule if the window is still active.
+                if let Err(e) = tick_schedule(&mut state, &mut inhibitor, &tray_handle).await {
+                    eprintln!("double-double: schedule tick failed: {e:#}");
+                }
+            }
+            _ = tick.tick() => {
+                // Refresh timer countdown in the tray tooltip / title.
+                if matches!(state.mode, Mode::Timer { .. }) {
+                    if state.mode.remaining_secs() == Some(0) {
+                        // Safety net if sleep_until raced.
+                        let _ = set_mode(
+                            &mut state,
+                            &mut inhibitor,
+                            &tray_handle,
+                            Mode::Off,
+                        )
+                        .await;
+                    } else {
+                        sync_tray(&tray_handle, &state.status()).await;
+                    }
+                }
+                if let Err(e) = tick_schedule(&mut state, &mut inhibitor, &tray_handle).await {
+                    eprintln!("double-double: schedule tick failed: {e:#}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -78,20 +302,112 @@ pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
     Ok(())
 }
 
-async fn apply_state(
-    inhibitor: &mut Inhibitor,
-    tray_handle: &ksni::Handle<CupTray>,
-    enabled: bool,
-) -> Result<()> {
-    inhibitor.set_enabled(enabled).await?;
-    sync_tray(tray_handle, enabled).await;
+fn apply_config_toml(state: &mut DaemonState, raw: &str) -> Result<()> {
+    let cfg = Config::from_toml_string(raw)?;
+    // Validate schedule times if enabled.
+    if cfg.schedule.enabled {
+        if cfg.schedule.start_time().is_none() {
+            anyhow::bail!("invalid schedule start time (use HH:MM)");
+        }
+        if cfg.schedule.end_time().is_none() {
+            anyhow::bail!("invalid schedule end time (use HH:MM)");
+        }
+    }
+    cfg.save()?;
+    if let Err(e) = hotkey::apply_from_config(&cfg) {
+        eprintln!("double-double: hotkey apply failed: {e:#}");
+    }
+    state.config = cfg;
     Ok(())
 }
 
-async fn sync_tray(tray_handle: &ksni::Handle<CupTray>, enabled: bool) {
+async fn set_mode(
+    state: &mut DaemonState,
+    inhibitor: &mut Inhibitor,
+    tray_handle: &ksni::Handle<CupTray>,
+    mode: Mode,
+) -> Result<()> {
+    let want_on = mode.is_on();
+    inhibitor.set_enabled(want_on).await?;
+    state.mode = mode;
+    sync_tray(tray_handle, &state.status()).await;
+    Ok(())
+}
+
+/// Auto-enable when *entering* a schedule window; auto-disable when leaving
+/// Schedule mode. Manual off mid-window stays off until the next entry edge
+/// (so the user is not fighting the scheduler every 15s).
+async fn tick_schedule(
+    state: &mut DaemonState,
+    inhibitor: &mut Inhibitor,
+    tray_handle: &ksni::Handle<CupTray>,
+) -> Result<()> {
+    let active = schedule_active_now(&state.config.schedule);
+    let entered = active && !state.in_schedule_window;
+    state.in_schedule_window = active;
+
+    match &state.mode {
+        Mode::Off if entered => {
+            set_mode(state, inhibitor, tray_handle, Mode::Schedule).await?;
+        }
+        Mode::Schedule if !active => {
+            set_mode(state, inhibitor, tray_handle, Mode::Off).await?;
+        }
+        Mode::Schedule if active => {
+            sync_tray(tray_handle, &state.status()).await;
+        }
+        _ => {
+            // Manual / Timer: leave alone.
+        }
+    }
+    Ok(())
+}
+
+async fn sync_tray(tray_handle: &ksni::Handle<CupTray>, status: &Status) {
+    let status = status.clone();
     let _ = tray_handle
-        .update(|tray: &mut CupTray| {
-            tray.enabled = enabled;
+        .update(move |tray: &mut CupTray| {
+            tray.apply_status(&status);
         })
         .await;
+}
+
+fn resolve_binary() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("double-double"))
+}
+
+fn spawn_preferences() -> Result<()> {
+    let bin = resolve_binary();
+    StdCommand::new(&bin)
+        .arg("preferences")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn {} preferences", bin.display()))?;
+    Ok(())
+}
+
+/// Ensure a daemon is running (for preferences / client helpers).
+pub async fn ensure_daemon() -> Result<()> {
+    if ipc::Client::try_connect().await.is_some() {
+        return Ok(());
+    }
+    let bin = resolve_binary();
+    StdCommand::new(&bin)
+        .arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("spawn {} daemon", bin.display()))?;
+
+    // Wait for the bus name to appear.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if ipc::Client::try_connect().await.is_some() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("timed out waiting for double-double daemon to start");
 }
