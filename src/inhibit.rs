@@ -38,10 +38,6 @@ impl Inhibitor {
         Ok(self.is_enabled())
     }
 
-    pub async fn toggle(&mut self) -> Result<bool> {
-        self.set_enabled(!self.is_enabled()).await
-    }
-
     async fn inhibit(&mut self) -> Result<()> {
         if self.cookie.is_some() {
             return Ok(());

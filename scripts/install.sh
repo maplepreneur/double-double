@@ -61,7 +61,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" 2>/dev/null || true
 fi
 
-echo "==> Installing Super+Ctrl+I hotkey"
+echo "==> Installing hotkeys (toggle + quick menu)"
 "$BIN_DIR/double-double" install-hotkey
 
 echo ""
@@ -69,8 +69,11 @@ echo "Double Double installed."
 echo "  Binary:    $BIN_DIR/double-double"
 echo "  App menu:  Double Double (pin to dash if you like)"
 echo "  Autostart: $AUTOSTART_DIR/double-double.desktop"
-echo "  Hotkey:    Super+Ctrl+I"
+echo "  Hotkeys:   Super+Ctrl+I       toggle keep-awake"
+echo "             Super+Shift+Ctrl+I quick menu"
 echo "  Icon:      Red cup (full when on, outline when off)"
 echo ""
-echo "Start now with:  double-double"
+echo "Start tray:     double-double daemon"
+echo "Preferences:    double-double"
+echo "Quick menu:     double-double quick"
 echo "  (ensure $BIN_DIR is on your PATH)"

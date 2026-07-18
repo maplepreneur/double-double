@@ -10,16 +10,22 @@ Keep your GNOME session awake — red cup energy for your computer.
 ## Features
 
 - Top-panel tray icon (StatusNotifierItem / AppIndicator)
-- Click the icon or use **Super+Ctrl+I** to toggle
-- CLI: `toggle`, `on`, `off`, `status`, `quit`
-- Autostart on login
-- Pinable `.desktop` launcher for the app menu / dash
+- **Preferences window** — launch from the app menu or tray → Preferences
+- **Timers** — stay awake 15m / 30m / 1h / 2h / 4h (or indefinitely)
+- **Schedule** — auto-enable on chosen days between start/end times
+- **Hotkeys**
+  - **Super+Ctrl+I** — toggle keep-awake
+  - **Super+Shift+Ctrl+I** — quick menu (logo, status, countdown, timers; Esc / click away to close)
+- Click the tray icon to toggle keep-awake
+- CLI for scripts and keybindings
+- Autostart on login (daemon only)
 - No root required
 
 ## Requirements
 
 - GNOME (tested on Zorin with GNOME Shell 46, Wayland)
 - AppIndicator / KStatusNotifierItem support (Zorin includes this by default)
+- GTK 4 + libadwaita (for the preferences window)
 
 ## Install
 
@@ -27,27 +33,73 @@ Keep your GNOME session awake — red cup energy for your computer.
 ./scripts/install.sh
 ```
 
-This builds a release binary into `~/.local/bin`, installs icons and desktop files, enables autostart, and registers the **Super+Ctrl+I** hotkey.
+This builds a release binary into `~/.local/bin`, installs icons and desktop files, enables autostart, and registers the hotkey.
 
 Ensure `~/.local/bin` is on your `PATH`, then:
 
 ```bash
-double-double
+double-double              # open preferences (starts tray daemon if needed)
+double-double daemon       # tray only (also used by autostart)
 ```
 
 ## Usage
 
 ```bash
-double-double              # start tray daemon
-double-double toggle       # flip keep-awake (hotkey runs this)
-double-double on | off
-double-double status       # prints on/off
+double-double                  # preferences window
+double-double preferences      # same
+double-double quick            # quick caffeinate popup
+double-double daemon           # tray daemon
+double-double daemon --on      # daemon, start already awake
+double-double toggle           # flip keep-awake (Super+Ctrl+I)
+double-double on | off         # indefinite on / off
+double-double timer 30m        # stay awake 30 minutes
+double-double timer 1h
+double-double timer forever
+double-double timer off
+double-double status           # on/off, mode, remaining time
 double-double quit
 double-double install-hotkey
 double-double uninstall-hotkey
 ```
 
-Tray menu: **Keep awake** (checkmark) · **Quit**
+### Quick menu (Super+Shift+Ctrl+I)
+
+Floating popup with:
+
+- Red cup logo (full when caffeinated, outline when decaf)
+- Current status (caffeinated / decaf / schedule)
+- Live **Decaf in …** countdown when a timer is running
+- Timer buttons: 15m · 30m · 1h · 2h · 4h · ∞ Forever · Decaf
+- Closes on **Escape** or click away
+
+
+### Tray menu
+
+- **Keep awake** — toggle indefinite on/off  
+- **Stay awake for** — 15m / 30m / 1h / 2h / 4h / indefinitely / turn off  
+- Schedule summary (read-only)  
+- **Preferences…**  
+- **Quit**
+
+### Settings file
+
+`~/.config/double-double/config.toml`
+
+```toml
+[hotkey]
+enabled = true
+binding = "<Super><Control>i"
+quick_enabled = true
+quick_binding = "<Super><Shift><Control>i"
+
+[schedule]
+enabled = false
+start = "09:00"
+end = "17:00"
+days = ["mon", "tue", "wed", "thu", "fri"]
+```
+
+Schedule windows may span midnight (e.g. start `22:00`, end `06:00`). While a **manual** or **timer** mode is active, the schedule will not override it; when a timer ends (or you turn off), schedule can take over again if you are still inside the window.
 
 ## How it works
 
@@ -58,15 +110,16 @@ org.gnome.SessionManager.Inhibit
   flags = suspend (4) | idle (8)
 ```
 
-The inhibitor is held for as long as the daemon runs and is released on quit or disable. Manual lock (**Super+L**) still works.
+The inhibitor is held for as long as the chosen mode lasts and is released on quit, timer expiry, schedule end, or disable. Manual lock (**Super+L**) still works.
 
-The global hotkey is a GNOME **custom keybinding** (required on Wayland).
+Global hotkeys are GNOME **custom keybindings** (required on Wayland).
 
 ## Development
 
 ```bash
-cargo run
-cargo run -- toggle
+cargo run -- preferences
+cargo run -- daemon
+cargo run -- timer 30m
 cargo build --release
 ```
 
