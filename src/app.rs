@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::config::{schedule_active_now, Config};
+use crate::focus::{self, apps as focus_apps, FocusState};
 use crate::hotkey;
 use crate::inhibit::Inhibitor;
 use crate::ipc::{self, AwakeMode, Command, Status};
@@ -62,12 +63,23 @@ struct DaemonState {
 
 impl DaemonState {
     fn status(&self) -> Status {
+        let focus = self.focus_state();
         Status {
             enabled: self.mode.is_on(),
             mode: self.mode.as_awake_mode(),
             remaining_secs: self.mode.remaining_secs(),
             schedule_summary: self.config.schedule.summary(),
+            focus_enabled: focus.focus_enabled,
+            focus_active: focus.focus_active,
         }
+    }
+
+    fn focus_state(&self) -> FocusState {
+        FocusState::from_config(&self.config.focus, self.mode.is_on())
+    }
+
+    fn focus_enforcing(&self) -> bool {
+        focus::is_enforcing(&self.config.focus, self.mode.is_on())
     }
 }
 
@@ -125,6 +137,10 @@ pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // Consume the immediate first tick so we don't double-fire with startup logic.
     tick.tick().await;
+
+    let mut focus_tick = tokio::time::interval(Duration::from_secs(1));
+    focus_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    focus_tick.tick().await;
 
     loop {
         let timer_deadline = match &state.mode {
@@ -204,6 +220,9 @@ pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
                     }
                     Some(Command::GetStatus { reply }) => {
                         let _ = reply.send(state.status());
+                    }
+                    Some(Command::GetFocusState { reply }) => {
+                        let _ = reply.send(state.focus_state());
                     }
                     Some(Command::GetConfig { reply }) => {
                         let raw = state
@@ -291,6 +310,16 @@ pub async fn run_daemon(start_enabled: Option<bool>) -> Result<()> {
                     eprintln!("double-double: schedule tick failed: {e:#}");
                 }
             }
+            _ = focus_tick.tick() => {
+                if state.focus_enforcing() {
+                    let focus = state.config.focus.clone();
+                    // /proc scan + kill is blocking; keep the async loop snappy.
+                    let _ = tokio::task::spawn_blocking(move || {
+                        focus_apps::enforce_once(&focus);
+                    })
+                    .await;
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("double-double: shutting down");
                 let _ = inhibitor.set_enabled(false).await;
@@ -372,19 +401,59 @@ async fn sync_tray(tray_handle: &ksni::Handle<CupTray>, status: &Status) {
         .await;
 }
 
+/// Resolve the on-disk double-double binary for spawning helper UIs.
+///
+/// Prefer a path that still exists. After `install` overwrites the binary while the
+/// daemon is still running, `/proc/self/exe` often points at a deleted inode and
+/// spawning that path fails or re-runs the old build.
 fn resolve_binary() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("double-double"))
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        let cleaned = PathBuf::from(
+            exe.to_string_lossy()
+                .trim_end_matches(" (deleted)")
+                .to_string(),
+        );
+        candidates.push(cleaned);
+        candidates.push(exe);
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".local/bin/double-double"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/double-double"));
+    candidates.push(PathBuf::from("/usr/bin/double-double"));
+    candidates.push(PathBuf::from("double-double"));
+
+    for path in candidates {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        // Relative name → hope PATH works at spawn time.
+        if path.components().count() == 1 {
+            return path;
+        }
+        if path.is_file() {
+            return path;
+        }
+    }
+    PathBuf::from("double-double")
 }
 
 fn spawn_preferences() -> Result<()> {
     let bin = resolve_binary();
-    StdCommand::new(&bin)
+    let child = StdCommand::new(&bin)
         .arg("preferences")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        // Leave stderr attached so spawn/UI failures show up in journal/daemon logs.
         .spawn()
         .with_context(|| format!("spawn {} preferences", bin.display()))?;
+    eprintln!(
+        "double-double: opened preferences via {} (pid {})",
+        bin.display(),
+        child.id()
+    );
     Ok(())
 }
 

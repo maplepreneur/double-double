@@ -16,6 +16,7 @@ pub const DEFAULT_QUICK_HOTKEY_BINDING: &str = "<Super><Shift><Control>i";
 pub struct Config {
     pub hotkey: HotkeyConfig,
     pub schedule: ScheduleConfig,
+    pub focus: FocusConfig,
 }
 
 impl Default for Config {
@@ -23,8 +24,121 @@ impl Default for Config {
         Self {
             hotkey: HotkeyConfig::default(),
             schedule: ScheduleConfig::default(),
+            focus: FocusConfig::default(),
         }
     }
+}
+
+/// Distraction blocking while caffeinated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusConfig {
+    /// When true, enforce selected app/website blocks while keep-awake is on.
+    pub enabled: bool,
+    /// Process / desktop-id match keys (case-insensitive), e.g. `discord`, `steam`.
+    pub apps: Vec<String>,
+    /// Hostnames to block (no scheme), e.g. `reddit.com`. Subdomains match.
+    pub websites: Vec<String>,
+}
+
+impl Default for FocusConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            apps: Vec::new(),
+            websites: Vec::new(),
+        }
+    }
+}
+
+impl FocusConfig {
+    /// Trim lists, normalize website hosts, drop empties.
+    pub fn normalize(&mut self) {
+        self.apps = self
+            .apps
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        // Dedup apps case-insensitively while keeping first casing.
+        let mut seen_apps = std::collections::HashSet::new();
+        self.apps.retain(|a| seen_apps.insert(a.to_ascii_lowercase()));
+
+        self.websites = self
+            .websites
+            .iter()
+            .filter_map(|s| normalize_website(s))
+            .collect();
+        let mut seen_sites = std::collections::HashSet::new();
+        self.websites
+            .retain(|s| seen_sites.insert(s.to_ascii_lowercase()));
+    }
+
+    /// True when Focus is configured to do something useful.
+    pub fn has_blocks(&self) -> bool {
+        !self.apps.is_empty() || !self.websites.is_empty()
+    }
+}
+
+/// Parse a user-entered website into a bare hostname (lowercase).
+pub fn normalize_website(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut s = s.to_string();
+    // Strip scheme
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("HTTPS://"))
+        .or_else(|| s.strip_prefix("HTTP://"))
+    {
+        s = rest.to_string();
+    }
+    // Strip path / query / fragment
+    if let Some(idx) = s.find(|c| c == '/' || c == '?' || c == '#') {
+        s.truncate(idx);
+    }
+    // Strip credentials and port for matching host only
+    if let Some(at) = s.rfind('@') {
+        s = s[at + 1..].to_string();
+    }
+    if let Some(colon) = s.find(':') {
+        // IPv6 in brackets not expected; treat as host:port
+        if !s.starts_with('[') {
+            s.truncate(colon);
+        }
+    }
+    s = s.trim().trim_end_matches('.').to_ascii_lowercase();
+    if s.is_empty() || s == "localhost" {
+        return None;
+    }
+    // Basic sanity: must contain a letter or be multi-label
+    if !s.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Hostname suffix match with label boundary (`reddit.com` matches `www.reddit.com`, not `notreddit.com`).
+/// Mirrored in the browser extension; kept here for config tests and future shared use.
+#[allow(dead_code)]
+pub fn host_matches_blocklist(host: &str, blocked: &[String]) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    for b in blocked {
+        let b = b.trim().trim_end_matches('.').to_ascii_lowercase();
+        if b.is_empty() {
+            continue;
+        }
+        if host == b || host.ends_with(&format!(".{b}")) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,20 +217,26 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<()> {
+        let mut cfg = self.clone();
+        cfg.focus.normalize();
         let dir = Self::config_dir()?;
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let path = dir.join("config.toml");
-        let raw = toml::to_string_pretty(self).context("serialize config")?;
+        let raw = toml::to_string_pretty(&cfg).context("serialize config")?;
         fs::write(&path, raw).with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
 
     pub fn to_toml_string(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("serialize config")
+        let mut cfg = self.clone();
+        cfg.focus.normalize();
+        toml::to_string_pretty(&cfg).context("serialize config")
     }
 
     pub fn from_toml_string(raw: &str) -> Result<Self> {
-        toml::from_str(raw).context("parse config toml")
+        let mut cfg: Self = toml::from_str(raw).context("parse config toml")?;
+        cfg.focus.normalize();
+        Ok(cfg)
     }
 }
 
@@ -319,5 +439,39 @@ mod tests {
         let mut on = cfg;
         on.enabled = true;
         assert_eq!(on.summary(), "Schedule: 09:00–17:00 (weekdays)");
+    }
+
+    #[test]
+    fn website_normalize() {
+        assert_eq!(
+            normalize_website("https://www.Reddit.com/r/all").as_deref(),
+            Some("www.reddit.com")
+        );
+        assert_eq!(normalize_website("youtube.com").as_deref(), Some("youtube.com"));
+        assert_eq!(normalize_website("  ").as_deref(), None);
+        assert_eq!(normalize_website("http://x.com:443/foo").as_deref(), Some("x.com"));
+    }
+
+    #[test]
+    fn website_suffix_match() {
+        let list = vec!["reddit.com".into(), "youtube.com".into()];
+        assert!(host_matches_blocklist("reddit.com", &list));
+        assert!(host_matches_blocklist("www.reddit.com", &list));
+        assert!(host_matches_blocklist("old.reddit.com", &list));
+        assert!(!host_matches_blocklist("notreddit.com", &list));
+        assert!(!host_matches_blocklist("reddit.com.evil.com", &list));
+        assert!(host_matches_blocklist("m.youtube.com", &list));
+    }
+
+    #[test]
+    fn focus_default_in_config_roundtrip() {
+        let raw = r#"
+[hotkey]
+enabled = true
+binding = "<Super><Control>i"
+"#;
+        let cfg = Config::from_toml_string(raw).unwrap();
+        assert!(!cfg.focus.enabled);
+        assert!(cfg.focus.apps.is_empty());
     }
 }

@@ -16,6 +16,9 @@ Keep your GNOME session awake — red cup energy for your computer.
 - **Hotkeys**
   - **Super+Ctrl+I** — toggle keep-awake
   - **Super+Shift+Ctrl+I** — quick menu (logo, status, countdown, timers; Esc / click away to close)
+- **Focus** — optional distraction blocking while caffeinated
+  - Block selected desktop apps (terminated if opened)
+  - Block selected websites via browser extension → inspirational quote page
 - Click the tray icon to toggle keep-awake
 - CLI for scripts and keybindings
 - Autostart on login (daemon only)
@@ -60,6 +63,8 @@ double-double status           # on/off, mode, remaining time
 double-double quit
 double-double install-hotkey
 double-double uninstall-hotkey
+double-double install-focus              # Focus extension + native messaging
+double-double install-focus --chrome-id=ID
 ```
 
 ### Quick menu (Super+Shift+Ctrl+I)
@@ -97,9 +102,41 @@ enabled = false
 start = "09:00"
 end = "17:00"
 days = ["mon", "tue", "wed", "thu", "fri"]
+
+[focus]
+enabled = false
+apps = ["discord", "steam"]
+websites = ["reddit.com", "youtube.com", "twitter.com"]
 ```
 
 Schedule windows may span midnight (e.g. start `22:00`, end `06:00`). While a **manual** or **timer** mode is active, the schedule will not override it; when a timer ends (or you turn off), schedule can take over again if you are still inside the window.
+
+### Focus mode
+
+When **Focus** is enabled in Preferences **and** keep-awake is on:
+
+| Target | Behaviour |
+|--------|-----------|
+| **Apps** | Matching processes are sent SIGTERM (then SIGKILL if needed) about once per second |
+| **Websites** | The browser extension redirects to a local inspirational page (~100 rotating quotes) |
+
+Focus is **fail-open**: if the daemon or extension is unavailable, browsing works normally. This is not a hard parental lock.
+
+#### Install the browser extension
+
+```bash
+double-double install-focus
+```
+
+Then:
+
+1. **Firefox** — `about:debugging` → This Firefox → Load Temporary Add-on → select  
+   `~/.local/share/double-double/focus/extension/manifest.json`
+2. **Chrome / Chromium / Brave** — `chrome://extensions` → Developer mode → Load unpacked → same folder  
+   Copy the extension ID, then run:  
+   `double-double install-focus --chrome-id=YOUR_ID`
+
+Native messaging host name: `org.voxelnorth.double_double` (wrapper: `~/.local/bin/double-double-nm`).
 
 ## How it works
 
