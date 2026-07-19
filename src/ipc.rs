@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 use zbus::{connection::Builder, interface, Connection, proxy};
 
 use crate::config::Config;
+use crate::focus::FocusState;
 
 pub const BUS_NAME: &str = "org.voxelnorth.DoubleDouble";
 pub const OBJECT_PATH: &str = "/org/voxelnorth/DoubleDouble";
@@ -46,6 +47,10 @@ pub struct Status {
     /// Seconds remaining for a timer; `None` if not in timer mode.
     pub remaining_secs: Option<u64>,
     pub schedule_summary: String,
+    /// Focus master switch from config.
+    pub focus_enabled: bool,
+    /// Focus currently enforcing (caffeinated + enabled + has blocks).
+    pub focus_active: bool,
 }
 
 /// Commands the daemon main loop processes.
@@ -67,6 +72,9 @@ pub enum Command {
     },
     GetStatus {
         reply: oneshot::Sender<Status>,
+    },
+    GetFocusState {
+        reply: oneshot::Sender<FocusState>,
     },
     GetConfig {
         reply: oneshot::Sender<String>,
@@ -139,6 +147,18 @@ impl DoubleDoubleService {
         Ok(status_to_tuple(status))
     }
 
+    /// JSON FocusState for the browser extension native messaging host.
+    async fn get_focus_state(&self) -> zbus::fdo::Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Command::GetFocusState { reply })
+            .map_err(|_| zbus::fdo::Error::Failed("daemon not accepting commands".into()))?;
+        let state = rx
+            .await
+            .map_err(|_| zbus::fdo::Error::Failed("daemon dropped reply".into()))?;
+        Ok(state.to_json())
+    }
+
     async fn get_config(&self) -> zbus::fdo::Result<String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -196,6 +216,8 @@ fn status_from_tuple(t: (bool, String, i64, String)) -> Status {
         mode: AwakeMode::from_str(&t.1),
         remaining_secs: if t.2 < 0 { None } else { Some(t.2 as u64) },
         schedule_summary: t.3,
+        focus_enabled: false,
+        focus_active: false,
     }
 }
 
@@ -221,6 +243,7 @@ trait DoubleDouble {
     async fn get_enabled(&self) -> zbus::Result<bool>;
     async fn set_timer(&self, minutes: i64) -> zbus::Result<(bool, String, i64, String)>;
     async fn get_status(&self) -> zbus::Result<(bool, String, i64, String)>;
+    async fn get_focus_state(&self) -> zbus::Result<String>;
     async fn get_config(&self) -> zbus::Result<String>;
     async fn set_config(&self, toml: &str) -> zbus::Result<()>;
     async fn open_preferences(&self) -> zbus::Result<()>;
@@ -283,7 +306,24 @@ impl Client {
 
     pub async fn get_status(&self) -> Result<Status> {
         let t = self.proxy.get_status().await.context("GetStatus")?;
-        Ok(status_from_tuple(t))
+        let mut status = status_from_tuple(t);
+        // Enrich with focus fields (separate method keeps legacy status tuple stable).
+        if let Ok(raw) = self.proxy.get_focus_state().await {
+            if let Ok(fs) = serde_json::from_str::<FocusState>(&raw) {
+                status.focus_enabled = fs.focus_enabled;
+                status.focus_active = fs.focus_active;
+            }
+        }
+        Ok(status)
+    }
+
+    pub async fn get_focus_state(&self) -> Result<FocusState> {
+        let raw = self
+            .proxy
+            .get_focus_state()
+            .await
+            .context("GetFocusState")?;
+        serde_json::from_str(&raw).context("parse FocusState JSON")
     }
 
     pub async fn get_config(&self) -> Result<Config> {

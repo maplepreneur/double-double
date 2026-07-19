@@ -51,7 +51,11 @@ pub fn run() -> Result<()> {
         }
     });
 
-    let code = app.run();
+    // Strip CLI subcommands so GApplication does not treat them as files to open.
+    let prog = std::env::args()
+        .next()
+        .unwrap_or_else(|| "double-double".into());
+    let code = app.run_with_args(&[prog.as_str()]);
     if code != glib::ExitCode::SUCCESS {
         anyhow::bail!("quick menu exited with {code:?}");
     }

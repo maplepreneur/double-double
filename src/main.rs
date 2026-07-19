@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod focus;
 mod hotkey;
 mod icons;
 mod inhibit;
@@ -57,6 +58,14 @@ enum Commands {
     InstallHotkey,
     /// Remove the Double Double custom keybinding
     UninstallHotkey,
+    /// Native messaging host for the Focus browser extension (stdio; browser-invoked)
+    NativeMessaging,
+    /// Install Focus extension assets and native messaging host manifests
+    InstallFocus {
+        /// Chrome/Chromium extension ID after loading unpacked (optional)
+        #[arg(long = "chrome-id")]
+        chrome_id: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -73,6 +82,17 @@ fn main() -> Result<()> {
         Some(Commands::UninstallHotkey) => {
             hotkey::uninstall()?;
             Ok(())
+        }
+        Some(Commands::InstallFocus { chrome_id }) => {
+            let report = focus::install::install_focus(chrome_id.as_deref())?;
+            focus::install::print_install_help(&report);
+            Ok(())
+        }
+        Some(Commands::NativeMessaging) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(focus::nm::run())
         }
         Some(cmd) => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -96,7 +116,9 @@ async fn async_main(cmd: Commands) -> Result<()> {
         Commands::Preferences
         | Commands::Quick
         | Commands::InstallHotkey
-        | Commands::UninstallHotkey => unreachable!(),
+        | Commands::UninstallHotkey
+        | Commands::NativeMessaging
+        | Commands::InstallFocus { .. } => unreachable!(),
     }
 }
 

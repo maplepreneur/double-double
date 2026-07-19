@@ -7,7 +7,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, Entry, Label, Orientation, Switch,
+    Align, Box as GtkBox, Button, CheckButton, Entry, Label, Orientation, ScrolledWindow, Switch,
+    TextBuffer, TextView, WrapMode,
 };
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, Application, ApplicationWindow, HeaderBar, PreferencesGroup};
@@ -25,6 +26,10 @@ struct UiState {
     start_entry: Entry,
     end_entry: Entry,
     day_checks: Vec<(chrono::Weekday, CheckButton)>,
+    focus_enabled: Switch,
+    focus_status: Label,
+    apps_buffer: TextBuffer,
+    websites_buffer: TextBuffer,
     hotkey_enabled: Switch,
     hotkey_entry: Entry,
     quick_enabled: Switch,
@@ -40,13 +45,28 @@ pub fn run() -> Result<()> {
     let rt_for_activate = Arc::clone(&rt);
 
     app.connect_activate(move |app| {
+        // Single-instance: tray may re-launch us — raise the existing window.
+        if let Some(win) = app.active_window() {
+            win.present();
+            return;
+        }
+        let existing: Vec<_> = app.windows();
+        if let Some(win) = existing.into_iter().next() {
+            win.present();
+            return;
+        }
         if let Err(e) = build_window(app, Arc::clone(&rt_for_activate)) {
             eprintln!("double-double: preferences UI failed: {e:#}");
             app.quit();
         }
     });
 
-    let code = app.run();
+    // Do not pass CLI subcommands (e.g. "preferences") into GApplication — it treats
+    // extra argv as files to open and aborts with "This application can not open files."
+    let prog = std::env::args()
+        .next()
+        .unwrap_or_else(|| "double-double".into());
+    let code = app.run_with_args(&[prog.as_str()]);
     if code != gtk4::glib::ExitCode::SUCCESS {
         anyhow::bail!("preferences exited with {code:?}");
     }
@@ -67,8 +87,8 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Double Double")
-        .default_width(440)
-        .default_height(580)
+        .default_width(460)
+        .default_height(720)
         .build();
 
     let header = HeaderBar::new();
@@ -207,11 +227,83 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
 
     page.append(&schedule_group);
 
+    // ── Focus ────────────────────────────────────────────────────────
+    let focus_group = PreferencesGroup::new();
+    focus_group.set_title("Focus");
+    focus_group.set_description(Some(
+        "Block selected apps and websites while caffeinated. Website blocking needs the browser extension (double-double install-focus).",
+    ));
+
+    let focus_enabled = Switch::new();
+    focus_enabled.set_active(initial_config.focus.enabled);
+    focus_enabled.set_valign(Align::Center);
+    let focus_en_row = ActionRow::new();
+    focus_en_row.set_title("Block distractions while caffeinated");
+    focus_en_row.set_subtitle("Master switch — only active when keep-awake is on");
+    focus_en_row.add_suffix(&focus_enabled);
+    focus_en_row.set_activatable_widget(Some(&focus_enabled));
+    focus_group.add(&focus_en_row);
+
+    let focus_status = Label::new(Some(&focus_status_text(&initial_status)));
+    focus_status.set_wrap(true);
+    focus_status.set_xalign(0.0);
+    focus_status.add_css_class("dim-label");
+    let focus_st_row = ActionRow::new();
+    focus_st_row.set_title("Focus status");
+    focus_st_row.add_suffix(&focus_status);
+    focus_group.add(&focus_st_row);
+
+    let apps_buffer = TextBuffer::new(None);
+    apps_buffer.set_text(&initial_config.focus.apps.join("\n"));
+    let apps_view = TextView::with_buffer(&apps_buffer);
+    apps_view.set_wrap_mode(WrapMode::WordChar);
+    apps_view.set_monospace(true);
+    apps_view.set_top_margin(6);
+    apps_view.set_bottom_margin(6);
+    apps_view.set_left_margin(8);
+    apps_view.set_right_margin(8);
+    let apps_scroll = ScrolledWindow::new();
+    apps_scroll.set_min_content_height(88);
+    apps_scroll.set_child(Some(&apps_view));
+    apps_scroll.add_css_class("card");
+    let apps_row = ActionRow::new();
+    apps_row.set_title("Blocked apps");
+    apps_row.set_subtitle("One process or desktop id per line (e.g. discord, steam)");
+    let apps_wrap = GtkBox::new(Orientation::Vertical, 6);
+    apps_wrap.set_hexpand(true);
+    apps_wrap.append(&apps_scroll);
+    apps_row.add_suffix(&apps_wrap);
+    focus_group.add(&apps_row);
+
+    let websites_buffer = TextBuffer::new(None);
+    websites_buffer.set_text(&initial_config.focus.websites.join("\n"));
+    let websites_view = TextView::with_buffer(&websites_buffer);
+    websites_view.set_wrap_mode(WrapMode::WordChar);
+    websites_view.set_monospace(true);
+    websites_view.set_top_margin(6);
+    websites_view.set_bottom_margin(6);
+    websites_view.set_left_margin(8);
+    websites_view.set_right_margin(8);
+    let websites_scroll = ScrolledWindow::new();
+    websites_scroll.set_min_content_height(88);
+    websites_scroll.set_child(Some(&websites_view));
+    websites_scroll.add_css_class("card");
+    let websites_row = ActionRow::new();
+    websites_row.set_title("Blocked websites");
+    websites_row.set_subtitle("One hostname per line (e.g. reddit.com, youtube.com)");
+    let websites_wrap = GtkBox::new(Orientation::Vertical, 6);
+    websites_wrap.set_hexpand(true);
+    websites_wrap.append(&websites_scroll);
+    websites_row.add_suffix(&websites_wrap);
+    focus_group.add(&websites_row);
+
+    page.append(&focus_group);
+
     // ── Hotkeys ──────────────────────────────────────────────────────
     let hotkey_group = PreferencesGroup::new();
     hotkey_group.set_title("Hotkeys");
     hotkey_group.set_description(Some(
-        "GNOME custom shortcuts. Toggle default: <Super><Control>i · Quick menu: <Super><Shift><Control>i",
+        "GNOME custom shortcuts. Toggle default: Super+Ctrl+I · Quick menu: Super+Shift+Ctrl+I",
     ));
 
     let hotkey_enabled = Switch::new();
@@ -287,6 +379,10 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
         start_entry: start_entry.clone(),
         end_entry: end_entry.clone(),
         day_checks,
+        focus_enabled: focus_enabled.clone(),
+        focus_status: focus_status.clone(),
+        apps_buffer: apps_buffer.clone(),
+        websites_buffer: websites_buffer.clone(),
         hotkey_enabled: hotkey_enabled.clone(),
         hotkey_entry: hotkey_entry.clone(),
         quick_enabled: quick_enabled.clone(),
@@ -308,6 +404,10 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
                 .filter(|(_, c)| c.is_active())
                 .map(|(d, _)| weekday_key(*d).to_string())
                 .collect();
+            cfg.focus.enabled = u.focus_enabled.is_active();
+            cfg.focus.apps = lines_from_buffer(&u.apps_buffer);
+            cfg.focus.websites = lines_from_buffer(&u.websites_buffer);
+            cfg.focus.normalize();
             cfg.hotkey.enabled = u.hotkey_enabled.is_active();
             cfg.hotkey.binding = u.hotkey_entry.text().to_string();
             cfg.hotkey.quick_enabled = u.quick_enabled.is_active();
@@ -320,6 +420,7 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
             }) {
                 Ok(status) => {
                     u.status_label.set_text(&status_text(&status));
+                    u.focus_status.set_text(&focus_status_text(&status));
                     u.save_feedback.set_text("Saved.");
                 }
                 Err(e) => {
@@ -337,6 +438,7 @@ fn build_window(app: &Application, rt: Arc<Runtime>) -> Result<()> {
             client.get_status().await
         }) {
             u.status_label.set_text(&status_text(&status));
+            u.focus_status.set_text(&focus_status_text(&status));
         }
         gtk4::glib::ControlFlow::Continue
     });
@@ -358,4 +460,25 @@ fn status_text(status: &Status) -> String {
         }
         AwakeMode::Schedule => format!("On (schedule) · {}", status.schedule_summary),
     }
+}
+
+fn focus_status_text(status: &Status) -> String {
+    if status.focus_active {
+        "Active — blocking distractions".into()
+    } else if status.focus_enabled && status.enabled {
+        "Armed — add apps or websites to block".into()
+    } else if status.focus_enabled {
+        "On — waiting for caffeinate".into()
+    } else {
+        "Off".into()
+    }
+}
+
+fn lines_from_buffer(buf: &TextBuffer) -> Vec<String> {
+    let (start, end) = buf.bounds();
+    buf.text(&start, &end, false)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
 }
